@@ -1,32 +1,52 @@
 
 /*
-  PERABOTS'26 - NEUROBOTS
-  Arduino UNO + L298N + 5 IR + HC-SR04 + TCS34725
+  ==============================================
+       NEUROBOTS - PERABOTS'26
+       ARDUINO UNO AUTONOMOUS ROBOT CONTROLLER
+  ==============================================
 
-  Features:
-  - Five sensor PID line following
-  - TCS34725 colour classification
-  - Red = LEFT instruction
-  - Blue = RIGHT instruction
-  - Broken-line recovery
-  - HC-SR04 distance measurement
-  - Three-bit green LED output
-  - Serial calibration and diagnostics
+  HARDWARE:
+  Arduino UNO
+  L298N Motor Driver
+  5 Digital IR Sensors
+  HC-SR04 Ultrasonic Sensor
+  TCS34725 Colour Sensor
+  3 Green LEDs
 
-  IMPORTANT:
-  This is a development controller. Competition route planning,
-  cube inspection movements and final-grid navigation must be
-  calibrated and tested before enabling them.
+  IR OUTPUT:
+  HIGH = BLACK
+  LOW  = WHITE
+
+  COLOUR INSTRUCTIONS:
+  RED  = LEFT
+  BLUE = RIGHT
+
+  CUBE VALUES:
+  LEFT   = 4
+  MIDDLE = 2
+  RIGHT  = 1
+
+  SERIAL COMMANDS:
+  G = Start line following
+  S = Stop motors
+  I = Read IR sensors
+  C = Read colour sensor
+  U = Read ultrasonic sensor
+  1 = Inspect left cube position
+  2 = Inspect middle cube position
+  3 = Inspect right cube position
+  P = Print binary pattern
+  R = Reset cube pattern
+  T = Print pending colour instruction
 */
 
 #include <Wire.h>
 #include <Adafruit_TCS34725.h>
 
-// =====================================================
-// 1. PIN CONFIGURATION
-// =====================================================
+// ==============================================
+// 1. MOTOR DRIVER PINS
+// ==============================================
 
-// L298N
 #define ENA 9
 #define IN1 5
 #define IN2 6
@@ -35,161 +55,184 @@
 #define IN4 8
 #define ENB 10
 
-// Five IR sensors
+// ==============================================
+// 2. FIVE IR SENSOR PINS
+// ==============================================
+
 #define IR_FL 2
 #define IR_L  3
 #define IR_C  4
 #define IR_R  13
 #define IR_FR A0
 
-// Ultrasonic
+#define LINE_STATE HIGH
+
+// ==============================================
+// 3. ULTRASONIC SENSOR
+// ==============================================
+
 #define US_TRIG 11
 #define US_ECHO 12
 
-// LEDs
+// ==============================================
+// 4. GREEN LED PINS
+// ==============================================
+
 #define LED_L A1
 #define LED_M A2
 #define LED_R A3
 
-// =====================================================
-// 2. CONFIGURATION
-// =====================================================
+// ==============================================
+// 5. MOTOR CALIBRATION
+// ==============================================
 
-// Your IR sensors output HIGH on black.
-#define LINE_STATE HIGH
+// Change polarity to -1 if a motor runs backwards
+// when forward movement is commanded.
 
-// Motor direction configuration.
-// Change to -1 if a motor rotates backwards when commanded forward.
-#define LEFT_MOTOR_POLARITY  1
-#define RIGHT_MOTOR_POLARITY 1
+#define LEFT_POLARITY  1
+#define RIGHT_POLARITY 1
 
-// Initial motor settings. Calibrate on your robot.
 int baseSpeed = 100;
-int maxSpeed = 170;
-int minSpeed = 0;
+int maximumSpeed = 170;
 
-// Your robot curves right at equal PWM.
-// A small right-side correction is an initial experiment.
+// Initial correction based on your rightward drift.
+// This is not a final calibrated value.
 int leftOffset = 0;
 int rightOffset = 10;
 
-// PID starting values. Tune on the actual track.
+// PID starting values
 float Kp = 22.0;
 float Ki = 0.0;
 float Kd = 12.0;
 
-// Sensor-to-colour-sensor distance not measured.
-// Do not use it for timing calculations yet.
-const float COLOR_SENSOR_OFFSET_CM = 0.0;
+// ==============================================
+// 6. SENSOR CALIBRATION
+// ==============================================
 
-// HC-SR04 initial threshold from your readings:
-// cube = 5 cm, empty = 13 cm.
-const float CUBE_THRESHOLD_CM = 9.0;
+// Your ultrasonic measurements:
+// Cube present = 5 cm
+// Cube absent  = 13 cm
 
-// Sensor timeout
-const unsigned long ULTRASONIC_TIMEOUT = 30000UL;
+const float CUBE_THRESHOLD = 9.0;
 
-// Safety timeout for loss of line
-const unsigned long LINE_LOST_TIMEOUT = 1200;
+// Ultrasonic timeout
+const unsigned long ECHO_TIMEOUT = 30000UL;
 
-// Colour sensor
+// Stop if the line cannot be recovered
+const unsigned long LINE_TIMEOUT = 1200;
+
+// ==============================================
+// 7. TCS34725 INITIALIZATION
+// ==============================================
+
 Adafruit_TCS34725 tcs(
   TCS34725_INTEGRATIONTIME_50MS,
   TCS34725_GAIN_4X
 );
 
-// =====================================================
-// 3. ENUMS AND VARIABLES
-// =====================================================
+bool colourSensorReady = false;
 
-enum SurfaceColor {
-  COLOR_UNKNOWN,
-  COLOR_WHITE,
-  COLOR_BLACK,
-  COLOR_RED,
-  COLOR_BLUE
+// ==============================================
+// 8. ROBOT STATES
+// ==============================================
+
+enum RobotState {
+  STOPPED,
+  LINE_FOLLOWING,
+  LINE_LOST
 };
 
-enum TurnInstruction {
-  TURN_NONE,
-  TURN_LEFT,
-  TURN_RIGHT
+enum Colour {
+  UNKNOWN,
+  WHITE,
+  BLACK,
+  RED,
+  BLUE
 };
 
-enum RobotMode {
-  MODE_CALIBRATION,
-  MODE_LINE_FOLLOW,
-  MODE_STOPPED,
-  MODE_ERROR
+enum Direction {
+  NO_DIRECTION,
+  LEFT_DIRECTION,
+  RIGHT_DIRECTION
 };
 
-RobotMode robotMode = MODE_CALIBRATION;
+RobotState robotState = STOPPED;
 
-TurnInstruction pendingTurn = TURN_NONE;
+Direction pendingDirection = NO_DIRECTION;
 
-float lineError = 0;
+// ==============================================
+// 9. PID VARIABLES
+// ==============================================
+
+float error = 0;
 float previousError = 0;
 float integral = 0;
 
-int lastLineDirection = 0;
+int lastDirection = 0;
 
-unsigned long lastLineSeen = 0;
-unsigned long lastColorRead = 0;
-unsigned long lastDebugPrint = 0;
+unsigned long lastLineTime = 0;
+unsigned long lastColourTime = 0;
 
-bool tcsAvailable = false;
-bool junctionDetected = false;
+// ==============================================
+// 10. CUBE VARIABLES
+// ==============================================
 
-// Cube pattern: left=4, middle=2, right=1
-byte cubeLeft = 0;
-byte cubeMiddle = 0;
-byte cubeRight = 0;
+byte leftCube = 0;
+byte middleCube = 0;
+byte rightCube = 0;
 
-// =====================================================
-// 4. MOTOR CONTROL
-// =====================================================
+// ==============================================
+// 11. MOTOR FUNCTIONS
+// ==============================================
 
-void setOneMotor(
+void controlMotor(
   int pwmPin,
-  int pinA,
-  int pinB,
-  int speedValue,
+  int inA,
+  int inB,
+  int speed,
   int polarity
 ) {
-  speedValue = constrain(speedValue, -255, 255);
-  speedValue *= polarity;
+  speed = constrain(speed, -255, 255);
+  speed *= polarity;
 
-  if (speedValue > 0) {
-    digitalWrite(pinA, HIGH);
-    digitalWrite(pinB, LOW);
+  if (speed > 0) {
+    digitalWrite(inA, HIGH);
+    digitalWrite(inB, LOW);
   }
-  else if (speedValue < 0) {
-    digitalWrite(pinA, LOW);
-    digitalWrite(pinB, HIGH);
+  else if (speed < 0) {
+    digitalWrite(inA, LOW);
+    digitalWrite(inB, HIGH);
   }
   else {
-    digitalWrite(pinA, LOW);
-    digitalWrite(pinB, LOW);
+    digitalWrite(inA, LOW);
+    digitalWrite(inB, LOW);
   }
 
-  analogWrite(pwmPin, abs(speedValue));
+  analogWrite(pwmPin, abs(speed));
 }
 
 void setMotors(int leftSpeed, int rightSpeed) {
-  leftSpeed += leftOffset;
-  rightSpeed += rightOffset;
+
+  // Apply correction only during forward movement.
+  if (leftSpeed > 0) {
+    leftSpeed += leftOffset;
+  }
+
+  if (rightSpeed > 0) {
+    rightSpeed += rightOffset;
+  }
 
   leftSpeed = constrain(leftSpeed, -255, 255);
   rightSpeed = constrain(rightSpeed, -255, 255);
 
-  setOneMotor(
+  controlMotor(
     ENA, IN1, IN2,
-    leftSpeed, LEFT_MOTOR_POLARITY
+    leftSpeed, LEFT_POLARITY
   );
 
-  setOneMotor(
+  controlMotor(
     ENB, IN3, IN4,
-    rightSpeed, RIGHT_MOTOR_POLARITY
+    rightSpeed, RIGHT_POLARITY
   );
 }
 
@@ -197,96 +240,106 @@ void stopMotors() {
   setMotors(0, 0);
 }
 
-void moveForward(int speedValue) {
-  setMotors(speedValue, speedValue);
+void forward(int speed) {
+  setMotors(speed, speed);
 }
 
-void pivotLeft(int speedValue) {
-  setMotors(-speedValue, speedValue);
+void pivotLeft(int speed) {
+  setMotors(-speed, speed);
 }
 
-void pivotRight(int speedValue) {
-  setMotors(speedValue, -speedValue);
+void pivotRight(int speed) {
+  setMotors(speed, -speed);
 }
 
-// =====================================================
-// 5. IR SENSOR READING
-// =====================================================
+// ==============================================
+// 12. IR SENSOR FUNCTIONS
+// ==============================================
 
-bool readBlack(int pin) {
+bool readIR(int pin) {
   return digitalRead(pin) == LINE_STATE;
 }
 
-void readIRSensors(bool s[5]) {
-  s[0] = readBlack(IR_FL);
-  s[1] = readBlack(IR_L);
-  s[2] = readBlack(IR_C);
-  s[3] = readBlack(IR_R);
-  s[4] = readBlack(IR_FR);
+void getIRValues(bool sensor[5]) {
+
+  sensor[0] = readIR(IR_FL);
+  sensor[1] = readIR(IR_L);
+  sensor[2] = readIR(IR_C);
+  sensor[3] = readIR(IR_R);
+  sensor[4] = readIR(IR_FR);
 }
 
-void printIRValues() {
-  bool s[5];
-  readIRSensors(s);
+void printIR() {
 
-  Serial.print("IR: ");
+  bool sensor[5];
+  getIRValues(sensor);
+
+  Serial.print("Far Left | Left | Centre | Right | Far Right: ");
 
   for (int i = 0; i < 5; i++) {
-    Serial.print(s[i] ? "1 " : "0 ");
+    Serial.print(sensor[i] ? "1 " : "0 ");
   }
 
   Serial.println();
 }
 
-// =====================================================
-// 6. PID LINE FOLLOWING
-// =====================================================
+// ==============================================
+// 13. PID LINE FOLLOWING
+// ==============================================
 
-bool calculateLineError(float &error) {
-  bool s[5];
-  readIRSensors(s);
+bool calculateError(float &result) {
 
-  // Weights from far-left to far-right.
-  const int weights[5] = {-2, -1, 0, 1, 2};
+  bool sensor[5];
+  getIRValues(sensor);
 
-  int weightedTotal = 0;
-  int activeSensors = 0;
+  const int weights[5] = {
+    -2, -1, 0, 1, 2
+  };
+
+  int total = 0;
+  int active = 0;
 
   for (int i = 0; i < 5; i++) {
-    if (s[i]) {
-      weightedTotal += weights[i];
-      activeSensors++;
+
+    if (sensor[i]) {
+      total += weights[i];
+      active++;
     }
   }
 
-  if (activeSensors == 0) {
+  if (active == 0) {
     return false;
   }
 
-  error = (float)weightedTotal / activeSensors;
+  result = (float)total / active;
 
-  if (error < 0) lastLineDirection = -1;
-  if (error > 0) lastLineDirection = 1;
+  if (result < 0) lastDirection = -1;
+  if (result > 0) lastDirection = 1;
 
   return true;
 }
 
-void followLinePID() {
-  float error;
+void followLine() {
 
-  if (!calculateLineError(error)) {
-    if (millis() - lastLineSeen > LINE_LOST_TIMEOUT) {
+  float currentError;
+
+  if (!calculateError(currentError)) {
+
+    if (millis() - lastLineTime > LINE_TIMEOUT) {
+
       stopMotors();
-      robotMode = MODE_ERROR;
-      Serial.println("ERROR: LINE LOST");
+      robotState = LINE_LOST;
+
+      Serial.println("LINE LOST - ROBOT STOPPED");
+
       return;
     }
 
-    // Short recovery using the last known direction.
-    if (lastLineDirection < 0) {
+    // Temporary low-speed recovery
+    if (lastDirection == -1) {
       pivotLeft(65);
     }
-    else if (lastLineDirection > 0) {
+    else if (lastDirection == 1) {
       pivotRight(65);
     }
     else {
@@ -296,70 +349,73 @@ void followLinePID() {
     return;
   }
 
-  lastLineSeen = millis();
+  lastLineTime = millis();
 
-  integral += error;
+  integral += currentError;
   integral = constrain(integral, -30, 30);
 
-  float derivative = error - previousError;
+  float derivative = currentError - previousError;
 
   float correction =
-    Kp * error +
+    Kp * currentError +
     Ki * integral +
     Kd * derivative;
 
-  previousError = error;
+  previousError = currentError;
 
+  // Positive error means line is on the right.
   int leftSpeed =
-    baseSpeed - (int)correction;
-
-  int rightSpeed =
     baseSpeed + (int)correction;
 
+  int rightSpeed =
+    baseSpeed - (int)correction;
+
   leftSpeed = constrain(
-    leftSpeed, minSpeed, maxSpeed
+    leftSpeed, 0, maximumSpeed
   );
 
   rightSpeed = constrain(
-    rightSpeed, minSpeed, maxSpeed
+    rightSpeed, 0, maximumSpeed
   );
 
   setMotors(leftSpeed, rightSpeed);
 }
 
-// =====================================================
-// 7. COLOUR CLASSIFICATION
-// =====================================================
+// ==============================================
+// 14. COLOUR CLASSIFICATION
+// ==============================================
 
-SurfaceColor classifyColor(
+Colour classifyColour(
   uint16_t r,
   uint16_t g,
   uint16_t b,
   uint16_t c
 ) {
+
+  // Black
   if (c < 2500) {
-    return COLOR_BLACK;
+    return BLACK;
   }
 
-  // Red patch
+  // Red
   if (
     c >= 5000 &&
     r > (uint32_t)g * 2 &&
     r > (uint32_t)b * 2
   ) {
-    return COLOR_RED;
+    return RED;
   }
 
-  // Blue patch
+  // Blue
   if (
     c >= 5000 &&
     b > (uint32_t)r * 2 &&
     b > (uint32_t)g * 1.5
   ) {
-    return COLOR_BLUE;
+    return BLUE;
   }
 
-  // White floor
+  // White
   if (
     c >= 9000 &&
     r > 0 && g > 0 && b > 0 &&
@@ -368,105 +424,103 @@ SurfaceColor classifyColor(
     (uint32_t)b * 10 > (uint32_t)g * 5 &&
     (uint32_t)b * 10 < (uint32_t)g * 15
   ) {
-    return COLOR_WHITE;
+    return WHITE;
   }
 
-  return COLOR_UNKNOWN;
+  return UNKNOWN;
 }
 
-SurfaceColor readSurfaceColor() {
-  if (!tcsAvailable) {
-    return COLOR_UNKNOWN;
+Colour readColour() {
+
+  if (!colourSensorReady) {
+    return UNKNOWN;
   }
 
   uint16_t r, g, b, c;
 
   tcs.getRawData(&r, &g, &b, &c);
 
-  return classifyColor(r, g, b, c);
+  return classifyColour(r, g, b, c);
 }
 
-void updateColorInstruction() {
-  if (!tcsAvailable) return;
+void updateColour() {
 
-  if (millis() - lastColorRead < 80) return;
+  if (!colourSensorReady) return;
 
-  lastColorRead = millis();
-
-  SurfaceColor color = readSurfaceColor();
-
-  if (color == COLOR_RED) {
-    pendingTurn = TURN_LEFT;
+  if (millis() - lastColourTime < 100) {
+    return;
   }
-  else if (color == COLOR_BLUE) {
-    pendingTurn = TURN_RIGHT;
+
+  lastColourTime = millis();
+
+  Colour colour = readColour();
+
+  if (colour == RED) {
+    pendingDirection = LEFT_DIRECTION;
+  }
+
+  else if (colour == BLUE) {
+    pendingDirection = RIGHT_DIRECTION;
   }
 }
 
-void printColorReading() {
-  if (!tcsAvailable) {
-    Serial.println("TCS34725 unavailable");
+void printColour() {
+
+  if (!colourSensorReady) {
+    Serial.println("TCS34725 NOT AVAILABLE");
     return;
   }
 
   uint16_t r, g, b, c;
+
   tcs.getRawData(&r, &g, &b, &c);
 
-  Serial.print("R=");
+  Colour colour = classifyColour(r, g, b, c);
+
+  Serial.print("R: ");
   Serial.print(r);
-  Serial.print(" G=");
+
+  Serial.print(" G: ");
   Serial.print(g);
-  Serial.print(" B=");
+
+  Serial.print(" B: ");
   Serial.print(b);
-  Serial.print(" C=");
+
+  Serial.print(" C: ");
   Serial.println(c);
+
+  Serial.print("Classification: ");
+
+  switch (colour) {
+
+    case WHITE:
+      Serial.println("WHITE");
+      break;
+
+    case BLACK:
+      Serial.println("BLACK");
+      break;
+
+    case RED:
+      Serial.println("RED - LEFT");
+      break;
+
+    case BLUE:
+      Serial.println("BLUE - RIGHT");
+      break;
+
+    default:
+      Serial.println("UNKNOWN");
+      break;
+  }
 }
 
-// =====================================================
-// 8. JUNCTION DETECTION
-// =====================================================
+// ==============================================
+// 15. ULTRASONIC FUNCTIONS
+// ==============================================
 
-// This only detects a broad line pattern.
-// It does NOT identify a specific junction or route.
-bool detectBroadJunction() {
-  bool s[5];
-  readIRSensors(s);
+float readDistance() {
 
-  int count = 0;
-
-  for (int i = 0; i < 5; i++) {
-    if (s[i]) count++;
-  }
-
-  return count >= 4;
-}
-
-// A pending colour instruction is retained.
-// Actual turning is deliberately not automatic here:
-// the robot's sensor-to-junction timing and turn geometry
-// still need physical calibration.
-void handleJunction() {
-  if (pendingTurn == TURN_NONE) {
-    return;
-  }
-
-  Serial.print("Junction instruction pending: ");
-
-  if (pendingTurn == TURN_LEFT) {
-    Serial.println("LEFT");
-  }
-  else if (pendingTurn == TURN_RIGHT) {
-    Serial.println("RIGHT");
-  }
-
-  // Do not execute an uncalibrated turn.
-}
-
-// =====================================================
-// 9. ULTRASONIC DISTANCE
-// =====================================================
-
-float readUltrasonicCM() {
   digitalWrite(US_TRIG, LOW);
   delayMicroseconds(2);
 
@@ -478,7 +532,7 @@ float readUltrasonicCM() {
   unsigned long duration = pulseIn(
     US_ECHO,
     HIGH,
-    ULTRASONIC_TIMEOUT
+    ECHO_TIMEOUT
   );
 
   if (duration == 0) {
@@ -488,126 +542,231 @@ float readUltrasonicCM() {
   return duration * 0.0343 / 2.0;
 }
 
-int detectCube() {
-  float distance = readUltrasonicCM();
+int inspectCube() {
+
+  float distance = readDistance();
 
   if (distance < 0) {
-    Serial.println("No ultrasonic echo");
+    Serial.println("NO ECHO");
     return -1;
   }
 
-  Serial.print("Cube inspection distance: ");
+  Serial.print("Distance: ");
   Serial.print(distance);
   Serial.println(" cm");
 
-  return distance < CUBE_THRESHOLD_CM ? 1 : 0;
+  if (distance < CUBE_THRESHOLD) {
+    Serial.println("CUBE DETECTED");
+    return 1;
+  }
+
+  Serial.println("NO CUBE DETECTED");
+  return 0;
 }
 
-// =====================================================
-// 10. CUBE BINARY AND LED OUTPUT
-// =====================================================
+// ==============================================
+// 16. LED OUTPUT
+// ==============================================
 
-void displayCubePattern() {
-  digitalWrite(LED_L, cubeLeft);
-  digitalWrite(LED_M, cubeMiddle);
-  digitalWrite(LED_R, cubeRight);
+void updateLEDs() {
+
+  digitalWrite(LED_L, leftCube);
+  digitalWrite(LED_M, middleCube);
+  digitalWrite(LED_R, rightCube);
 }
 
-byte getDecimalValue() {
-  return
-    (cubeLeft << 2) |
-    (cubeMiddle << 1) |
-    cubeRight;
-}
+void clearLEDs() {
 
-void clearCubeLEDs() {
   digitalWrite(LED_L, LOW);
   digitalWrite(LED_M, LOW);
   digitalWrite(LED_R, LOW);
 }
 
-void printCubePattern() {
-  Serial.print("Binary: ");
+byte calculateDecimal() {
 
-  Serial.print(cubeLeft);
-  Serial.print(cubeMiddle);
-  Serial.println(cubeRight);
-
-  Serial.print("Decimal destination: ");
-  Serial.println(getDecimalValue());
+  return
+    (leftCube << 2) |
+    (middleCube << 1) |
+    rightCube;
 }
 
-// =====================================================
-// 11. SERIAL COMMANDS
-// =====================================================
+void printBinary() {
 
-void processSerialCommands() {
+  Serial.print("Binary: ");
+
+  Serial.print(leftCube);
+  Serial.print(middleCube);
+  Serial.println(rightCube);
+
+  Serial.print("Decimal: ");
+  Serial.println(calculateDecimal());
+
+  Serial.print("Destination: ");
+
+  if (calculateDecimal() == 0) {
+    Serial.println("No numbered destination");
+  }
+  else {
+    Serial.println(calculateDecimal());
+  }
+}
+
+// ==============================================
+// 17. MANUAL CUBE POSITION INSPECTION
+// ==============================================
+
+// Run these commands only when the robot is
+// correctly aligned with the corresponding position.
+// This function does not move the robot.
+
+void inspectLeftPosition() {
+
+  Serial.println("Inspecting LEFT position");
+
+  int result = inspectCube();
+
+  if (result >= 0) {
+    leftCube = result;
+    updateLEDs();
+    printBinary();
+  }
+}
+
+void inspectMiddlePosition() {
+
+  Serial.println("Inspecting MIDDLE position");
+
+  int result = inspectCube();
+
+  if (result >= 0) {
+    middleCube = result;
+    updateLEDs();
+    printBinary();
+  }
+}
+
+void inspectRightPosition() {
+
+  Serial.println("Inspecting RIGHT position");
+
+  int result = inspectCube();
+
+  if (result >= 0) {
+    rightCube = result;
+    updateLEDs();
+    printBinary();
+  }
+}
+
+// ==============================================
+// 18. SERIAL COMMANDS
+// ==============================================
+
+void serialCommands() {
+
   if (!Serial.available()) return;
 
   char command = Serial.read();
 
   switch (command) {
-    case 's':
-    case 'S':
-      stopMotors();
-      robotMode = MODE_STOPPED;
-      Serial.println("Robot stopped");
-      break;
 
-    case 'g':
     case 'G':
+    case 'g':
+
       integral = 0;
       previousError = 0;
-      lastLineSeen = millis();
-      robotMode = MODE_LINE_FOLLOW;
-      Serial.println("Line following enabled");
+      lastLineTime = millis();
+
+      robotState = LINE_FOLLOWING;
+
+      Serial.println("LINE FOLLOWING STARTED");
       break;
 
-    case 'i':
+    case 'S':
+    case 's':
+
+      stopMotors();
+      robotState = STOPPED;
+
+      Serial.println("ROBOT STOPPED");
+      break;
+
     case 'I':
-      printIRValues();
+    case 'i':
+      printIR();
       break;
 
-    case 'c':
     case 'C':
-      printColorReading();
+    case 'c':
+      printColour();
       break;
 
-    case 'u':
     case 'U':
-      Serial.println(readUltrasonicCM());
-      break;
+    case 'u':
 
-    case 'p':
-    case 'P':
-      printCubePattern();
-      break;
-
-    case '0':
-      cubeLeft = 0;
-      cubeMiddle = 0;
-      cubeRight = 0;
-      displayCubePattern();
-      printCubePattern();
+      Serial.print("Distance: ");
+      Serial.print(readDistance());
+      Serial.println(" cm");
       break;
 
     case '1':
-      cubeLeft = 1;
-      cubeMiddle = 0;
-      cubeRight = 1;
-      displayCubePattern();
-      printCubePattern();
+      inspectLeftPosition();
+      break;
+
+    case '2':
+      inspectMiddlePosition();
+      break;
+
+    case '3':
+      inspectRightPosition();
+      break;
+
+    case 'P':
+    case 'p':
+      printBinary();
+      break;
+
+    case 'R':
+    case 'r':
+
+      leftCube = 0;
+      middleCube = 0;
+      rightCube = 0;
+
+      clearLEDs();
+
+      Serial.println("CUBE PATTERN RESET");
+      printBinary();
+      break;
+
+    case 'T':
+    case 't':
+
+      Serial.print("Pending direction: ");
+
+      if (pendingDirection == LEFT_DIRECTION) {
+        Serial.println("LEFT");
+      }
+      else if (pendingDirection == RIGHT_DIRECTION) {
+        Serial.println("RIGHT");
+      }
+      else {
+        Serial.println("NONE");
+      }
+
       break;
   }
 }
 
-// =====================================================
-// 12. SETUP
-// =====================================================
+// ==============================================
+// 19. SETUP
+// ==============================================
 
 void setup() {
+
   Serial.begin(9600);
 
+  // Motor pins
   pinMode(ENA, OUTPUT);
   pinMode(IN1, OUTPUT);
   pinMode(IN2, OUTPUT);
@@ -616,87 +775,85 @@ void setup() {
   pinMode(IN3, OUTPUT);
   pinMode(IN4, OUTPUT);
 
+  // IR pins
   pinMode(IR_FL, INPUT);
   pinMode(IR_L, INPUT);
   pinMode(IR_C, INPUT);
   pinMode(IR_R, INPUT);
   pinMode(IR_FR, INPUT);
 
+  // Ultrasonic
   pinMode(US_TRIG, OUTPUT);
   pinMode(US_ECHO, INPUT);
 
+  // LEDs
   pinMode(LED_L, OUTPUT);
   pinMode(LED_M, OUTPUT);
   pinMode(LED_R, OUTPUT);
 
   stopMotors();
-  clearCubeLEDs();
+  clearLEDs();
 
+  // TCS34725
   Wire.begin();
 
   if (tcs.begin()) {
-    tcsAvailable = true;
-    Serial.println("TCS34725 detected");
+
+    colourSensorReady = true;
+
+    Serial.println("TCS34725 READY");
+
   }
   else {
-    tcsAvailable = false;
-    Serial.println("WARNING: TCS34725 not detected");
+
+    colourSensorReady = false;
+
+    Serial.println("WARNING: TCS34725 NOT FOUND");
   }
 
-  lastLineSeen = millis();
+  robotState = STOPPED;
 
   Serial.println();
-  Serial.println("==============================");
-  Serial.println(" PERABOTS'26 NEUROBOTS");
-  Serial.println("==============================");
-  Serial.println("Calibration mode");
-  Serial.println("S = Stop");
+  Serial.println("==================================");
+  Serial.println(" NEUROBOTS - PERABOTS'26");
+  Serial.println(" ARDUINO UNO ROBOT CONTROLLER");
+  Serial.println("==================================");
+
   Serial.println("G = Start line following");
-  Serial.println("I = Read IR sensors");
-  Serial.println("C = Read colour sensor");
-  Serial.println("U = Read ultrasonic");
-  Serial.println("P = Print binary pattern");
-  Serial.println("==============================");
+  Serial.println("S = Stop");
+  Serial.println("I = IR readings");
+  Serial.println("C = Colour readings");
+  Serial.println("U = Ultrasonic reading");
+  Serial.println("1 = Inspect left cube");
+  Serial.println("2 = Inspect middle cube");
+  Serial.println("3 = Inspect right cube");
+  Serial.println("P = Print binary");
+  Serial.println("R = Reset binary");
+  Serial.println("T = Pending turn");
+
+  Serial.println("==================================");
+  Serial.println("ROBOT READY - MOTORS STOPPED");
 }
 
-// =====================================================
-// 13. MAIN LOOP
-// =====================================================
+// ==============================================
+// 20. MAIN LOOP
+// ==============================================
 
 void loop() {
-  processSerialCommands();
 
-  if (robotMode == MODE_STOPPED ||
-      robotMode == MODE_ERROR ||
-      robotMode == MODE_CALIBRATION) {
+  serialCommands();
+
+  if (robotState == STOPPED ||
+      robotState == LINE_LOST) {
+
     stopMotors();
     return;
   }
 
-  if (robotMode == MODE_LINE_FOLLOW) {
-    updateColorInstruction();
+  if (robotState == LINE_FOLLOWING) {
 
-    bool broadJunction = detectBroadJunction();
+    updateColour();
 
-    if (broadJunction && !junctionDetected) {
-      junctionDetected = true;
-      handleJunction();
-    }
-
-    if (!broadJunction) {
-      junctionDetected = false;
-    }
-
-    followLinePID();
-  }
-
-  if (millis() - lastDebugPrint > 500) {
-    lastDebugPrint = millis();
-
-    Serial.print("Mode: ");
-    Serial.print((int)robotMode);
-
-    Serial.print(" | Pending turn: ");
-    Serial.println((int)pendingTurn);
+    followLine();
   }
 }
