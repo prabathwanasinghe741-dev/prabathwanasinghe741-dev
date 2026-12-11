@@ -1,489 +1,702 @@
 
-#include <Arduino.h>
+/*
+  PERABOTS'26 - NEUROBOTS
+  Arduino UNO + L298N + 5 IR + HC-SR04 + TCS34725
 
-// =====================================
-// NEUROBOTS - MAZE LINE FOLLOWER
-// Arduino UNO + L298N + 5 IR + HC-SR04
-// =====================================
+  Features:
+  - Five sensor PID line following
+  - TCS34725 colour classification
+  - Red = LEFT instruction
+  - Blue = RIGHT instruction
+  - Broken-line recovery
+  - HC-SR04 distance measurement
+  - Three-bit green LED output
+  - Serial calibration and diagnostics
 
-// MOTOR DRIVER
+  IMPORTANT:
+  This is a development controller. Competition route planning,
+  cube inspection movements and final-grid navigation must be
+  calibrated and tested before enabling them.
+*/
+
+#include <Wire.h>
+#include <Adafruit_TCS34725.h>
+
+// =====================================================
+// 1. PIN CONFIGURATION
+// =====================================================
+
+// L298N
 #define ENA 9
 #define IN1 5
 #define IN2 6
+
 #define IN3 7
 #define IN4 8
 #define ENB 10
 
-// IR SENSORS
-#define S1 2
-#define S2 3
-#define S3 4
-#define S4 13
-#define S5 A0
+// Five IR sensors
+#define IR_FL 2
+#define IR_L  3
+#define IR_C  4
+#define IR_R  13
+#define IR_FR A0
 
-#define LINE LOW
-
-// ULTRASONIC
-#define TRIG 11
-#define ECHO 12
+// Ultrasonic
+#define US_TRIG 11
+#define US_ECHO 12
 
 // LEDs
-#define LED_LEFT A1
-#define LED_MIDDLE A2
-#define LED_RIGHT A3
+#define LED_L A1
+#define LED_M A2
+#define LED_R A3
 
-// =====================================
-// TUNING
-// =====================================
+// =====================================================
+// 2. CONFIGURATION
+// =====================================================
 
-int BASE_SPEED = 85;
-int TURN_SPEED = 85;
-int MAX_SPEED = 130;
+// Your IR sensors output HIGH on black.
+#define LINE_STATE HIGH
 
-float KP = 20.0;
-float KD = 10.0;
+// Motor direction configuration.
+// Change to -1 if a motor rotates backwards when commanded forward.
+#define LEFT_MOTOR_POLARITY  1
+#define RIGHT_MOTOR_POLARITY 1
 
-int lastError = 0;
+// Initial motor settings. Calibrate on your robot.
+int baseSpeed = 100;
+int maxSpeed = 170;
+int minSpeed = 0;
 
-const unsigned long DEAD_END_TIME = 650;
-const unsigned long TURN_TIMEOUT = 1200;
-const unsigned long UTURN_TIMEOUT = 1800;
+// Your robot curves right at equal PWM.
+// A small right-side correction is an initial experiment.
+int leftOffset = 0;
+int rightOffset = 10;
 
-const int OBSTACLE_DISTANCE = 12;
+// PID starting values. Tune on the actual track.
+float Kp = 22.0;
+float Ki = 0.0;
+float Kd = 12.0;
 
-// Junction timing
-const unsigned long JUNCTION_FORWARD_TIME = 180;
+// Sensor-to-colour-sensor distance not measured.
+// Do not use it for timing calculations yet.
+const float COLOR_SENSOR_OFFSET_CM = 0.0;
 
-// =====================================
-// SENSOR VARIABLES
-// =====================================
+// HC-SR04 initial threshold from your readings:
+// cube = 5 cm, empty = 13 cm.
+const float CUBE_THRESHOLD_CM = 9.0;
 
-int s[5];
+// Sensor timeout
+const unsigned long ULTRASONIC_TIMEOUT = 30000UL;
 
-void readIR() {
-  s[0] = digitalRead(S1);
-  s[1] = digitalRead(S2);
-  s[2] = digitalRead(S3);
-  s[3] = digitalRead(S4);
-  s[4] = digitalRead(S5);
+// Safety timeout for loss of line
+const unsigned long LINE_LOST_TIMEOUT = 1200;
+
+// Colour sensor
+Adafruit_TCS34725 tcs(
+  TCS34725_INTEGRATIONTIME_50MS,
+  TCS34725_GAIN_4X
+);
+
+// =====================================================
+// 3. ENUMS AND VARIABLES
+// =====================================================
+
+enum SurfaceColor {
+  COLOR_UNKNOWN,
+  COLOR_WHITE,
+  COLOR_BLACK,
+  COLOR_RED,
+  COLOR_BLUE
+};
+
+enum TurnInstruction {
+  TURN_NONE,
+  TURN_LEFT,
+  TURN_RIGHT
+};
+
+enum RobotMode {
+  MODE_CALIBRATION,
+  MODE_LINE_FOLLOW,
+  MODE_STOPPED,
+  MODE_ERROR
+};
+
+RobotMode robotMode = MODE_CALIBRATION;
+
+TurnInstruction pendingTurn = TURN_NONE;
+
+float lineError = 0;
+float previousError = 0;
+float integral = 0;
+
+int lastLineDirection = 0;
+
+unsigned long lastLineSeen = 0;
+unsigned long lastColorRead = 0;
+unsigned long lastDebugPrint = 0;
+
+bool tcsAvailable = false;
+bool junctionDetected = false;
+
+// Cube pattern: left=4, middle=2, right=1
+byte cubeLeft = 0;
+byte cubeMiddle = 0;
+byte cubeRight = 0;
+
+// =====================================================
+// 4. MOTOR CONTROL
+// =====================================================
+
+void setOneMotor(
+  int pwmPin,
+  int pinA,
+  int pinB,
+  int speedValue,
+  int polarity
+) {
+  speedValue = constrain(speedValue, -255, 255);
+  speedValue *= polarity;
+
+  if (speedValue > 0) {
+    digitalWrite(pinA, HIGH);
+    digitalWrite(pinB, LOW);
+  }
+  else if (speedValue < 0) {
+    digitalWrite(pinA, LOW);
+    digitalWrite(pinB, HIGH);
+  }
+  else {
+    digitalWrite(pinA, LOW);
+    digitalWrite(pinB, LOW);
+  }
+
+  analogWrite(pwmPin, abs(speedValue));
 }
 
-bool black(int i) {
-  return s[i] == LINE;
+void setMotors(int leftSpeed, int rightSpeed) {
+  leftSpeed += leftOffset;
+  rightSpeed += rightOffset;
+
+  leftSpeed = constrain(leftSpeed, -255, 255);
+  rightSpeed = constrain(rightSpeed, -255, 255);
+
+  setOneMotor(
+    ENA, IN1, IN2,
+    leftSpeed, LEFT_MOTOR_POLARITY
+  );
+
+  setOneMotor(
+    ENB, IN3, IN4,
+    rightSpeed, RIGHT_MOTOR_POLARITY
+  );
 }
 
-int blackCount() {
-  int count = 0;
+void stopMotors() {
+  setMotors(0, 0);
+}
+
+void moveForward(int speedValue) {
+  setMotors(speedValue, speedValue);
+}
+
+void pivotLeft(int speedValue) {
+  setMotors(-speedValue, speedValue);
+}
+
+void pivotRight(int speedValue) {
+  setMotors(speedValue, -speedValue);
+}
+
+// =====================================================
+// 5. IR SENSOR READING
+// =====================================================
+
+bool readBlack(int pin) {
+  return digitalRead(pin) == LINE_STATE;
+}
+
+void readIRSensors(bool s[5]) {
+  s[0] = readBlack(IR_FL);
+  s[1] = readBlack(IR_L);
+  s[2] = readBlack(IR_C);
+  s[3] = readBlack(IR_R);
+  s[4] = readBlack(IR_FR);
+}
+
+void printIRValues() {
+  bool s[5];
+  readIRSensors(s);
+
+  Serial.print("IR: ");
 
   for (int i = 0; i < 5; i++) {
-    if (black(i)) count++;
+    Serial.print(s[i] ? "1 " : "0 ");
   }
 
-  return count;
+  Serial.println();
 }
 
-bool anyLine() {
-  return blackCount() > 0;
-}
+// =====================================================
+// 6. PID LINE FOLLOWING
+// =====================================================
 
-// =====================================
-// MOTOR CONTROL
-// =====================================
+bool calculateLineError(float &error) {
+  bool s[5];
+  readIRSensors(s);
 
-void leftMotor(int speed) {
-  speed = constrain(speed, -255, 255);
+  // Weights from far-left to far-right.
+  const int weights[5] = {-2, -1, 0, 1, 2};
 
-  if (speed >= 0) {
-    digitalWrite(IN1, HIGH);
-    digitalWrite(IN2, LOW);
-  } else {
-    digitalWrite(IN1, LOW);
-    digitalWrite(IN2, HIGH);
-  }
-
-  analogWrite(ENA, abs(speed));
-}
-
-void rightMotor(int speed) {
-  speed = constrain(speed, -255, 255);
-
-  if (speed >= 0) {
-    digitalWrite(IN3, HIGH);
-    digitalWrite(IN4, LOW);
-  } else {
-    digitalWrite(IN3, LOW);
-    digitalWrite(IN4, HIGH);
-  }
-
-  analogWrite(ENB, abs(speed));
-}
-
-void stopRobot() {
-  analogWrite(ENA, 0);
-  analogWrite(ENB, 0);
-
-  digitalWrite(IN1, LOW);
-  digitalWrite(IN2, LOW);
-  digitalWrite(IN3, LOW);
-  digitalWrite(IN4, LOW);
-}
-
-void forward(int speed) {
-  leftMotor(speed);
-  rightMotor(speed);
-}
-
-void backward(int speed) {
-  leftMotor(-speed);
-  rightMotor(-speed);
-}
-
-void rotateLeft() {
-  leftMotor(-TURN_SPEED);
-  rightMotor(TURN_SPEED);
-}
-
-void rotateRight() {
-  leftMotor(TURN_SPEED);
-  rightMotor(-TURN_SPEED);
-}
-
-// =====================================
-// ULTRASONIC
-// =====================================
-
-long distanceCM() {
-  digitalWrite(TRIG, LOW);
-  delayMicroseconds(3);
-
-  digitalWrite(TRIG, HIGH);
-  delayMicroseconds(10);
-
-  digitalWrite(TRIG, LOW);
-
-  unsigned long duration =
-    pulseIn(ECHO, HIGH, 25000UL);
-
-  if (duration == 0) return 999;
-
-  return duration * 0.0343 / 2;
-}
-
-bool obstacle() {
-  long d = distanceCM();
-  return d < OBSTACLE_DISTANCE;
-}
-
-// =====================================
-// LINE FOLLOWING
-// =====================================
-
-int getError() {
-  readIR();
-
-  int weights[5] = {-4, -2, 0, 2, 4};
-
-  int total = 0;
-  int count = 0;
+  int weightedTotal = 0;
+  int activeSensors = 0;
 
   for (int i = 0; i < 5; i++) {
-    if (black(i)) {
-      total += weights[i];
-      count++;
+    if (s[i]) {
+      weightedTotal += weights[i];
+      activeSensors++;
     }
   }
 
-  if (count == 0) return lastError;
-
-  return total / count;
-}
-
-void followLine() {
-  int error = getError();
-
-  int derivative = error - lastError;
-
-  int correction = KP * error + KD * derivative;
-
-  int leftSpeed = BASE_SPEED + correction;
-  int rightSpeed = BASE_SPEED - correction;
-
-  leftSpeed = constrain(leftSpeed, 0, MAX_SPEED);
-  rightSpeed = constrain(rightSpeed, 0, MAX_SPEED);
-
-  leftMotor(leftSpeed);
-  rightMotor(rightSpeed);
-
-  lastError = error;
-}
-
-// =====================================
-// JUNCTION DETECTION
-// =====================================
-
-bool leftAvailable() {
-  readIR();
-  return black(0);
-}
-
-bool rightAvailable() {
-  readIR();
-  return black(4);
-}
-
-bool straightAvailable() {
-  readIR();
-  return black(2);
-}
-
-bool junctionDetected() {
-  readIR();
-
-  // Wide black area or both outer sensors
-  if (blackCount() >= 4) return true;
-
-  if (black(0) && black(4)) return true;
-
-  return false;
-}
-
-// =====================================
-// TURN CONTROL
-// =====================================
-
-bool findCenterLine(unsigned long timeout) {
-  unsigned long start = millis();
-
-  while (millis() - start < timeout) {
-    readIR();
-
-    if (black(2)) {
-      stopRobot();
-      delay(100);
-      lastError = 0;
-      return true;
-    }
+  if (activeSensors == 0) {
+    return false;
   }
 
-  stopRobot();
-  return false;
+  error = (float)weightedTotal / activeSensors;
+
+  if (error < 0) lastLineDirection = -1;
+  if (error > 0) lastLineDirection = 1;
+
+  return true;
 }
 
-bool turnLeft() {
-  stopRobot();
-  delay(100);
+void followLinePID() {
+  float error;
 
-  rotateLeft();
-
-  bool found = findCenterLine(TURN_TIMEOUT);
-
-  stopRobot();
-  return found;
-}
-
-bool turnRight() {
-  stopRobot();
-  delay(100);
-
-  rotateRight();
-
-  bool found = findCenterLine(TURN_TIMEOUT);
-
-  stopRobot();
-  return found;
-}
-
-bool turnAround() {
-  stopRobot();
-  delay(100);
-
-  rotateRight();
-
-  bool found = findCenterLine(UTURN_TIMEOUT);
-
-  stopRobot();
-  return found;
-}
-
-// =====================================
-// BRANCH SELECTION
-// =====================================
-
-// 0 = LEFT
-// 1 = STRAIGHT
-// 2 = RIGHT
-
-byte triedBranches = 0;
-
-bool tryNextBranch() {
-  stopRobot();
-  delay(100);
-
-  readIR();
-
-  // LEFT
-  if (!(triedBranches & 0b001) && leftAvailable()) {
-    triedBranches |= 0b001;
-
-    if (turnLeft()) return true;
-  }
-
-  // STRAIGHT
-  if (!(triedBranches & 0b010) && straightAvailable()) {
-    triedBranches |= 0b010;
-
-    forward(BASE_SPEED);
-    delay(JUNCTION_FORWARD_TIME);
-
-    return true;
-  }
-
-  // RIGHT
-  if (!(triedBranches & 0b100) && rightAvailable()) {
-    triedBranches |= 0b100;
-
-    if (turnRight()) return true;
-  }
-
-  return false;
-}
-
-// =====================================
-// DEAD END
-// =====================================
-
-unsigned long noLineSince = 0;
-
-void handleDeadEnd() {
-  stopRobot();
-  delay(150);
-
-  Serial.println("DEAD END");
-
-  // Turn around and search for the previous path
-  if (!turnAround()) {
-    stopRobot();
-    Serial.println("RETURN LINE NOT FOUND");
-    while (true) stopRobot();
-  }
-
-  // Follow the line in reverse direction
-  // until the previous junction is reached.
-  unsigned long start = millis();
-  bool reachedJunction = false;
-
-  while (millis() - start < 5000) {
-    if (obstacle()) {
-      stopRobot();
+  if (!calculateLineError(error)) {
+    if (millis() - lastLineSeen > LINE_LOST_TIMEOUT) {
+      stopMotors();
+      robotMode = MODE_ERROR;
+      Serial.println("ERROR: LINE LOST");
       return;
     }
 
-    followLine();
-
-    if (junctionDetected()) {
-      stopRobot();
-      reachedJunction = true;
-      break;
+    // Short recovery using the last known direction.
+    if (lastLineDirection < 0) {
+      pivotLeft(65);
     }
+    else if (lastLineDirection > 0) {
+      pivotRight(65);
+    }
+    else {
+      stopMotors();
+    }
+
+    return;
   }
 
-  if (!reachedJunction) {
-    stopRobot();
-    Serial.println("PARENT JUNCTION NOT FOUND");
-    while (true) stopRobot();
-  }
+  lastLineSeen = millis();
 
-  // This prototype resets the branch choices.
-  // A full maze solver needs a per-junction memory stack.
-  triedBranches = 0;
+  integral += error;
+  integral = constrain(integral, -30, 30);
 
-  stopRobot();
-  delay(150);
+  float derivative = error - previousError;
+
+  float correction =
+    Kp * error +
+    Ki * integral +
+    Kd * derivative;
+
+  previousError = error;
+
+  int leftSpeed =
+    baseSpeed - (int)correction;
+
+  int rightSpeed =
+    baseSpeed + (int)correction;
+
+  leftSpeed = constrain(
+    leftSpeed, minSpeed, maxSpeed
+  );
+
+  rightSpeed = constrain(
+    rightSpeed, minSpeed, maxSpeed
+  );
+
+  setMotors(leftSpeed, rightSpeed);
 }
 
-// =====================================
-// SETUP
-// =====================================
+// =====================================================
+// 7. COLOUR CLASSIFICATION
+// =====================================================
+
+SurfaceColor classifyColor(
+  uint16_t r,
+  uint16_t g,
+  uint16_t b,
+  uint16_t c
+) {
+  if (c < 2500) {
+    return COLOR_BLACK;
+  }
+
+  // Red patch
+  if (
+    c >= 5000 &&
+    r > (uint32_t)g * 2 &&
+    r > (uint32_t)b * 2
+  ) {
+    return COLOR_RED;
+  }
+
+  // Blue patch
+  if (
+    c >= 5000 &&
+    b > (uint32_t)r * 2 &&
+    b > (uint32_t)g * 1.5
+  ) {
+    return COLOR_BLUE;
+  }
+
+  // White floor
+  if (
+    c >= 9000 &&
+    r > 0 && g > 0 && b > 0 &&
+    (uint32_t)r * 10 > (uint32_t)g * 6 &&
+    (uint32_t)r * 10 < (uint32_t)g * 14 &&
+    (uint32_t)b * 10 > (uint32_t)g * 5 &&
+    (uint32_t)b * 10 < (uint32_t)g * 15
+  ) {
+    return COLOR_WHITE;
+  }
+
+  return COLOR_UNKNOWN;
+}
+
+SurfaceColor readSurfaceColor() {
+  if (!tcsAvailable) {
+    return COLOR_UNKNOWN;
+  }
+
+  uint16_t r, g, b, c;
+
+  tcs.getRawData(&r, &g, &b, &c);
+
+  return classifyColor(r, g, b, c);
+}
+
+void updateColorInstruction() {
+  if (!tcsAvailable) return;
+
+  if (millis() - lastColorRead < 80) return;
+
+  lastColorRead = millis();
+
+  SurfaceColor color = readSurfaceColor();
+
+  if (color == COLOR_RED) {
+    pendingTurn = TURN_LEFT;
+  }
+  else if (color == COLOR_BLUE) {
+    pendingTurn = TURN_RIGHT;
+  }
+}
+
+void printColorReading() {
+  if (!tcsAvailable) {
+    Serial.println("TCS34725 unavailable");
+    return;
+  }
+
+  uint16_t r, g, b, c;
+  tcs.getRawData(&r, &g, &b, &c);
+
+  Serial.print("R=");
+  Serial.print(r);
+  Serial.print(" G=");
+  Serial.print(g);
+  Serial.print(" B=");
+  Serial.print(b);
+  Serial.print(" C=");
+  Serial.println(c);
+}
+
+// =====================================================
+// 8. JUNCTION DETECTION
+// =====================================================
+
+// This only detects a broad line pattern.
+// It does NOT identify a specific junction or route.
+bool detectBroadJunction() {
+  bool s[5];
+  readIRSensors(s);
+
+  int count = 0;
+
+  for (int i = 0; i < 5; i++) {
+    if (s[i]) count++;
+  }
+
+  return count >= 4;
+}
+
+// A pending colour instruction is retained.
+// Actual turning is deliberately not automatic here:
+// the robot's sensor-to-junction timing and turn geometry
+// still need physical calibration.
+void handleJunction() {
+  if (pendingTurn == TURN_NONE) {
+    return;
+  }
+
+  Serial.print("Junction instruction pending: ");
+
+  if (pendingTurn == TURN_LEFT) {
+    Serial.println("LEFT");
+  }
+  else if (pendingTurn == TURN_RIGHT) {
+    Serial.println("RIGHT");
+  }
+
+  // Do not execute an uncalibrated turn.
+}
+
+// =====================================================
+// 9. ULTRASONIC DISTANCE
+// =====================================================
+
+float readUltrasonicCM() {
+  digitalWrite(US_TRIG, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(US_TRIG, HIGH);
+  delayMicroseconds(10);
+
+  digitalWrite(US_TRIG, LOW);
+
+  unsigned long duration = pulseIn(
+    US_ECHO,
+    HIGH,
+    ULTRASONIC_TIMEOUT
+  );
+
+  if (duration == 0) {
+    return -1;
+  }
+
+  return duration * 0.0343 / 2.0;
+}
+
+int detectCube() {
+  float distance = readUltrasonicCM();
+
+  if (distance < 0) {
+    Serial.println("No ultrasonic echo");
+    return -1;
+  }
+
+  Serial.print("Cube inspection distance: ");
+  Serial.print(distance);
+  Serial.println(" cm");
+
+  return distance < CUBE_THRESHOLD_CM ? 1 : 0;
+}
+
+// =====================================================
+// 10. CUBE BINARY AND LED OUTPUT
+// =====================================================
+
+void displayCubePattern() {
+  digitalWrite(LED_L, cubeLeft);
+  digitalWrite(LED_M, cubeMiddle);
+  digitalWrite(LED_R, cubeRight);
+}
+
+byte getDecimalValue() {
+  return
+    (cubeLeft << 2) |
+    (cubeMiddle << 1) |
+    cubeRight;
+}
+
+void clearCubeLEDs() {
+  digitalWrite(LED_L, LOW);
+  digitalWrite(LED_M, LOW);
+  digitalWrite(LED_R, LOW);
+}
+
+void printCubePattern() {
+  Serial.print("Binary: ");
+
+  Serial.print(cubeLeft);
+  Serial.print(cubeMiddle);
+  Serial.println(cubeRight);
+
+  Serial.print("Decimal destination: ");
+  Serial.println(getDecimalValue());
+}
+
+// =====================================================
+// 11. SERIAL COMMANDS
+// =====================================================
+
+void processSerialCommands() {
+  if (!Serial.available()) return;
+
+  char command = Serial.read();
+
+  switch (command) {
+    case 's':
+    case 'S':
+      stopMotors();
+      robotMode = MODE_STOPPED;
+      Serial.println("Robot stopped");
+      break;
+
+    case 'g':
+    case 'G':
+      integral = 0;
+      previousError = 0;
+      lastLineSeen = millis();
+      robotMode = MODE_LINE_FOLLOW;
+      Serial.println("Line following enabled");
+      break;
+
+    case 'i':
+    case 'I':
+      printIRValues();
+      break;
+
+    case 'c':
+    case 'C':
+      printColorReading();
+      break;
+
+    case 'u':
+    case 'U':
+      Serial.println(readUltrasonicCM());
+      break;
+
+    case 'p':
+    case 'P':
+      printCubePattern();
+      break;
+
+    case '0':
+      cubeLeft = 0;
+      cubeMiddle = 0;
+      cubeRight = 0;
+      displayCubePattern();
+      printCubePattern();
+      break;
+
+    case '1':
+      cubeLeft = 1;
+      cubeMiddle = 0;
+      cubeRight = 1;
+      displayCubePattern();
+      printCubePattern();
+      break;
+  }
+}
+
+// =====================================================
+// 12. SETUP
+// =====================================================
 
 void setup() {
-  pinMode(ENA, OUTPUT);
-  pinMode(ENB, OUTPUT);
+  Serial.begin(9600);
 
+  pinMode(ENA, OUTPUT);
   pinMode(IN1, OUTPUT);
   pinMode(IN2, OUTPUT);
+
+  pinMode(ENB, OUTPUT);
   pinMode(IN3, OUTPUT);
   pinMode(IN4, OUTPUT);
 
-  pinMode(S1, INPUT);
-  pinMode(S2, INPUT);
-  pinMode(S3, INPUT);
-  pinMode(S4, INPUT);
-  pinMode(S5, INPUT);
+  pinMode(IR_FL, INPUT);
+  pinMode(IR_L, INPUT);
+  pinMode(IR_C, INPUT);
+  pinMode(IR_R, INPUT);
+  pinMode(IR_FR, INPUT);
 
-  pinMode(TRIG, OUTPUT);
-  pinMode(ECHO, INPUT);
+  pinMode(US_TRIG, OUTPUT);
+  pinMode(US_ECHO, INPUT);
 
-  pinMode(LED_LEFT, OUTPUT);
-  pinMode(LED_MIDDLE, OUTPUT);
-  pinMode(LED_RIGHT, OUTPUT);
+  pinMode(LED_L, OUTPUT);
+  pinMode(LED_M, OUTPUT);
+  pinMode(LED_R, OUTPUT);
 
-  stopRobot();
+  stopMotors();
+  clearCubeLEDs();
 
-  Serial.begin(9600);
+  Wire.begin();
 
-  delay(1000);
+  if (tcs.begin()) {
+    tcsAvailable = true;
+    Serial.println("TCS34725 detected");
+  }
+  else {
+    tcsAvailable = false;
+    Serial.println("WARNING: TCS34725 not detected");
+  }
+
+  lastLineSeen = millis();
+
+  Serial.println();
+  Serial.println("==============================");
+  Serial.println(" PERABOTS'26 NEUROBOTS");
+  Serial.println("==============================");
+  Serial.println("Calibration mode");
+  Serial.println("S = Stop");
+  Serial.println("G = Start line following");
+  Serial.println("I = Read IR sensors");
+  Serial.println("C = Read colour sensor");
+  Serial.println("U = Read ultrasonic");
+  Serial.println("P = Print binary pattern");
+  Serial.println("==============================");
 }
 
-// =====================================
-// MAIN LOOP
-// =====================================
-
-bool junctionLocked = false;
+// =====================================================
+// 13. MAIN LOOP
+// =====================================================
 
 void loop() {
+  processSerialCommands();
 
-  // Obstacle protection
-  if (obstacle()) {
-    stopRobot();
+  if (robotMode == MODE_STOPPED ||
+      robotMode == MODE_ERROR ||
+      robotMode == MODE_CALIBRATION) {
+    stopMotors();
     return;
   }
 
-  readIR();
+  if (robotMode == MODE_LINE_FOLLOW) {
+    updateColorInstruction();
 
-  // Dead-end detection
-  if (!anyLine()) {
-    if (noLineSince == 0) {
-      noLineSince = millis();
+    bool broadJunction = detectBroadJunction();
+
+    if (broadJunction && !junctionDetected) {
+      junctionDetected = true;
+      handleJunction();
     }
 
-    if (millis() - noLineSince > DEAD_END_TIME) {
-      handleDeadEnd();
-      noLineSince = 0;
+    if (!broadJunction) {
+      junctionDetected = false;
     }
 
-    return;
+    followLinePID();
   }
 
-  noLineSince = 0;
+  if (millis() - lastDebugPrint > 500) {
+    lastDebugPrint = millis();
 
-  // Junction detection
-  if (junctionDetected() && !junctionLocked) {
-    stopRobot();
-    delay(100);
+    Serial.print("Mode: ");
+    Serial.print((int)robotMode);
 
-    junctionLocked = true;
-
-    if (!tryNextBranch()) {
-      handleDeadEnd();
-    }
-
-    return;
+    Serial.print(" | Pending turn: ");
+    Serial.println((int)pendingTurn);
   }
-
-  // Unlock after leaving junction
-  if (junctionLocked && blackCount() < 3) {
-    junctionLocked = false;
-  }
-
-  followLine();
 }
